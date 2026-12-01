@@ -168,7 +168,7 @@ func (m *Alpine) Directory(ctx context.Context) (*dagger.Directory, error) {
 }
 
 // packagePins returns each package as "name=version".
-func packagePins(pkgs []*goapk.RepositoryPackage) []string {
+func packagePins(pkgs []resolvedPackage) []string {
 	pins := make([]string, len(pkgs))
 	for i, pkg := range pkgs {
 		pins[i] = pkg.Name + "=" + pkg.Version
@@ -179,7 +179,12 @@ func packagePins(pkgs []*goapk.RepositoryPackage) []string {
 // resolve reads the repositories' current indexes and resolves the packages,
 // with all their dependencies, in install order. withBase adds the distro's
 // base packages, which Container installs and Directory leaves out.
-func (m *Alpine) resolve(ctx context.Context, withBase bool) ([]*goapk.RepositoryPackage, error) {
+//
+// The indexes are read and resolved in a child process (see resolveInChild),
+// so what apko keeps of them dies with it and this process, which then waits
+// on the engine for as long as the call takes, holds only the resolved
+// packages.
+func (m *Alpine) resolve(ctx context.Context, withBase bool) ([]resolvedPackage, error) {
 	var branch *goapk.ReleaseBranch
 	var repos []string
 
@@ -215,11 +220,12 @@ func (m *Alpine) resolve(ctx context.Context, withBase bool) ([]*goapk.Repositor
 	if m.ExtraRepositories != nil {
 		repos = append(repos, m.ExtraRepositories...)
 	}
-	indexes, err := goapk.GetRepositoryIndexes(ctx, repos, keys, m.Arch, goapk.WithHTTPClient(http.DefaultClient))
-	if err != nil {
-		return nil, fmt.Errorf("failed to get indexes: %w", err)
-	}
-	return resolvePackages(ctx, indexes, m.request(withBase))
+	return resolveInChild(ctx, resolveRequest{
+		Repositories: repos,
+		Keys:         keys,
+		Arch:         m.Arch,
+		Packages:     m.request(withBase),
+	})
 }
 
 // request is the packages to resolve: the configured ones, after the
@@ -240,23 +246,6 @@ func (m *Alpine) request(withBase bool) []string {
 	return allPkgs
 }
 
-// resolvePackages resolves pkgs, with all their dependencies, against
-// indexes, in install order.
-func resolvePackages(ctx context.Context, indexes []goapk.NamedIndex, pkgs []string) ([]*goapk.RepositoryPackage, error) {
-	pkgResolver := goapk.NewPkgResolver(ctx, indexes)
-	repoPkgs, conflicts, err := pkgResolver.GetPackagesWithDependencies(ctx, pkgs, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get packages: %w", err)
-	}
-	if len(conflicts) > 0 {
-		// conflicts aren't fatal, the most common one is "musl" on Wolfi, which only
-		// happens because some packages there explicitly say it cannot be a dependency
-		// (i.e. it's dependent on musl not being installed because it wants glibc).
-		fmt.Printf("unfatal package conflicts: %v\n", conflicts)
-	}
-	return repoPkgs, nil
-}
-
 // apkPkg is one package, unpacked.
 type apkPkg struct {
 	name string
@@ -265,7 +254,7 @@ type apkPkg struct {
 
 // unpackPkgs unpacks each package on its own, on the engine's architecture,
 // whatever the packages' architecture: unpacking runs nothing from them.
-func (m *Alpine) unpackPkgs(repoPkgs []*goapk.RepositoryPackage) []*apkPkg {
+func (m *Alpine) unpackPkgs(repoPkgs []resolvedPackage) []*apkPkg {
 	setupBase := core.NewContainer().From("busybox")
 
 	// Nothing here reads a package, so nothing is unpacked until something
@@ -273,7 +262,7 @@ func (m *Alpine) unpackPkgs(repoPkgs []*goapk.RepositoryPackage) []*apkPkg {
 	// shared by every image that installs that package.
 	alpinePkgs := make([]*apkPkg, len(repoPkgs))
 	for i, pkg := range repoPkgs {
-		url := pkg.URL()
+		url := pkg.URL
 		mntPath := filepath.Join("/mnt", filepath.Base(url))
 		outDir := "/out"
 
@@ -296,7 +285,7 @@ func (m *Alpine) unpackPkgs(repoPkgs []*goapk.RepositoryPackage) []*apkPkg {
 		// lib64 exists, which leaves the unpack the result every image shares.
 		// A lib64 link is left alone, to be resolved inside the package as
 		// before. A package with neither lib nor lib64 now carries an empty lib.
-		if m.Distro == DistroWolfi && pkg.PackageName() != "wolfi-baselayout" {
+		if m.Distro == DistroWolfi && pkg.Name != "wolfi-baselayout" {
 			dir = unpacked.WithExec([]string{"sh", "-c", "[ -L lib64 ] || mkdir -p lib64"}).Directory(outDir)
 			dir = dir.
 				WithDirectory("/lib", dir.Directory("/lib64")).
@@ -304,7 +293,7 @@ func (m *Alpine) unpackPkgs(repoPkgs []*goapk.RepositoryPackage) []*apkPkg {
 		}
 
 		alpinePkgs[i] = &apkPkg{
-			name: pkg.PackageName(),
+			name: pkg.Name,
 			dir:  dir,
 		}
 	}
@@ -314,7 +303,7 @@ func (m *Alpine) unpackPkgs(repoPkgs []*goapk.RepositoryPackage) []*apkPkg {
 func (m *Alpine) withPkgs(
 	ctx context.Context,
 	ctr *dagger.Container,
-	repoPkgs []*goapk.RepositoryPackage,
+	repoPkgs []resolvedPackage,
 ) (*dagger.Container, error) {
 	alpinePkgs := m.unpackPkgs(repoPkgs)
 
