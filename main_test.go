@@ -57,11 +57,11 @@ func testIndexes(t *testing.T, index string) []goapk.NamedIndex {
 
 func resolvePins(t *testing.T, index string, pkgs []string) []string {
 	t.Helper()
-	resolved, err := resolvePackages(context.Background(), testIndexes(t, index), pkgs)
+	resolved, _, err := resolvePackages(context.Background(), testIndexes(t, index), pkgs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pins := packagePins(resolved)
+	pins := packagePins(resolvedPackages(resolved))
 	slices.Sort(pins)
 	return pins
 }
