@@ -14,3 +14,8 @@ name = "alpine"
 [sdks.go.scopes.".".settings]
 dangEntrypoint = true
 unifiedClients = true
+
+# The alpine-dev module holds checks of the containers this module builds: run
+# them with `dagger check`.
+[modules.alpine-dev]
+source = ".dagger/modules/alpine-dev"

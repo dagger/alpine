@@ -6,9 +6,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,6 +49,22 @@ func New(
 	// +optional
 	// +default="ALPINE"
 	distro Distro,
+
+	// Make apk work in Container: record the installed packages in the apk
+	// database, configure /etc/apk, and on Wolfi add the apk-tools package.
+	// This affects Container and Resolve. Directory ignores it.
+	//
+	// The install scripts of these packages still don't run, and apk treats
+	// the packages as installed, so it doesn't run them later either.
+	//
+	// On Alpine, the first "apk add" may also install packages that apk
+	// selects itself (install_if), or switch to a provider that apk prefers.
+	//
+	// Packages pinned to a version, as Resolve returns them, stay pinned in
+	// /etc/apk/world. The extraRepositories are written to
+	// /etc/apk/repositories as given, including any credentials in their URLs.
+	// +optional
+	enableApk bool,
 ) (Alpine, error) {
 	if arch == "" {
 		arch = runtime.GOARCH
@@ -75,6 +93,7 @@ func New(
 		Packages:          packages,
 		ExtraRepositories: extraRepositories,
 		ExtraKeyURLs:      extraKeyURLs,
+		EnableApk:         enableApk,
 
 		GoArch: goArch,
 	}, nil
@@ -94,6 +113,8 @@ type Alpine struct {
 	ExtraRepositories []string
 	// Where to download additional keys from
 	ExtraKeyURLs []string
+	// Whether apk works in Container
+	EnableApk bool
 
 	// the GOARCH equivalent of Arch
 	// +private
@@ -102,28 +123,16 @@ type Alpine struct {
 
 // Build an Alpine Linux container
 func (m *Alpine) Container(ctx context.Context) (*dagger.Container, error) {
-	pkgs, err := m.resolve(ctx, true)
+	res, err := m.resolve(ctx, true)
 	if err != nil {
 		return nil, err
 	}
 
 	ctr := core.NewContainer(dagger.ContainerOpts{Platform: dagger.Platform("linux/" + m.GoArch)})
-	ctr, err = m.withPkgs(ctx, ctr, pkgs)
+	ctr, err = m.withPkgs(ctx, ctr, res.pkgs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create package container: %w", err)
 	}
-
-	// NOTE: "apk add" will not work in this container. Generally this is a good
-	// thing since it's more efficient to install all packages here and keep
-	// the output container immutable.
-	//
-	// However, if the need to support that arises the following would be needed:
-	// * /etc/apk/arch with the architecture written
-	// * /etc/apk/repositories with the list of repo urls
-	// * /etc/apk/world with each top level installed package name written
-	// * /etc/apk/keys/ with a file for each key
-	// * /lib/apk/db/installed with package metadata for each installed pkg
-	//   * the goapk.PackageToInstalled + AddInstalledPackage code helps here
 
 	ctr = ctr.WithEnvVariable("PATH", strings.Join([]string{
 		"/usr/local/sbin",
@@ -134,6 +143,13 @@ func (m *Alpine) Container(ctx context.Context) (*dagger.Container, error) {
 		"/bin",
 	}, ":"))
 
+	// By default "apk add" does not work in this container. Generally this is a
+	// good thing since it's more efficient to install all packages here and
+	// keep the output container immutable. EnableApk adds what apk needs.
+	if m.EnableApk {
+		ctr = m.withApk(ctr, res)
+	}
+
 	return ctr, nil
 }
 
@@ -143,11 +159,11 @@ func (m *Alpine) Container(ctx context.Context) (*dagger.Container, error) {
 // set for as long as the repositories keep these versions.
 // +cache="session"
 func (m *Alpine) Resolve(ctx context.Context) ([]string, error) {
-	pkgs, err := m.resolve(ctx, true)
+	res, err := m.resolve(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	return packagePins(pkgs), nil
+	return packagePins(res.pkgs), nil
 }
 
 // The packages' files, with all their dependencies, merged into one
@@ -156,12 +172,12 @@ func (m *Alpine) Resolve(ctx context.Context) ([]string, error) {
 // engine, so it can hold another architecture's files, such as a sysroot to
 // cross-compile against, or packages to add to an image with its own base.
 func (m *Alpine) Directory(ctx context.Context) (*dagger.Directory, error) {
-	pkgs, err := m.resolve(ctx, false)
+	res, err := m.resolve(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	dir := core.NewDirectory()
-	for _, pkg := range m.unpackPkgs(pkgs) {
+	for _, pkg := range m.unpackPkgs(res.pkgs) {
 		dir = dir.WithDirectory("/", pkg.dir)
 	}
 	return dir, nil
@@ -176,10 +192,18 @@ func packagePins(pkgs []*goapk.RepositoryPackage) []string {
 	return pins
 }
 
+// resolution is the packages to install, in install order, with the
+// repositories and keys they were resolved from.
+type resolution struct {
+	pkgs  []*goapk.RepositoryPackage
+	repos []string
+	keys  map[string][]byte
+}
+
 // resolve reads the repositories' current indexes and resolves the packages,
 // with all their dependencies, in install order. withBase adds the distro's
 // base packages, which Container installs and Directory leaves out.
-func (m *Alpine) resolve(ctx context.Context, withBase bool) ([]*goapk.RepositoryPackage, error) {
+func (m *Alpine) resolve(ctx context.Context, withBase bool) (*resolution, error) {
 	var branch *goapk.ReleaseBranch
 	var repos []string
 
@@ -219,7 +243,11 @@ func (m *Alpine) resolve(ctx context.Context, withBase bool) ([]*goapk.Repositor
 	if err != nil {
 		return nil, fmt.Errorf("failed to get indexes: %w", err)
 	}
-	return resolvePackages(ctx, indexes, m.request(withBase))
+	pkgs, err := resolvePackages(ctx, indexes, m.request(withBase))
+	if err != nil {
+		return nil, err
+	}
+	return &resolution{pkgs: pkgs, repos: repos, keys: keys}, nil
 }
 
 // request is the packages to resolve: the configured ones, after the
@@ -232,12 +260,23 @@ func (m *Alpine) request(withBase bool) []string {
 			basePkgs = []string{"alpine-baselayout", "alpine-release", "busybox", "apk-tools"}
 		case DistroWolfi:
 			basePkgs = []string{"busybox"}
+			// Alpine's base already has apk.
+			if m.EnableApk {
+				basePkgs = append(basePkgs, "apk-tools")
+			}
 		}
 	}
 	allPkgs := make([]string, 0, len(m.Packages)+len(basePkgs))
 	allPkgs = append(allPkgs, basePkgs...)
 	allPkgs = append(allPkgs, m.Packages...)
 	return allPkgs
+}
+
+// world is what /etc/apk/world lists: each requested package once.
+func (m *Alpine) world() []string {
+	world := m.request(true)
+	slices.Sort(world)
+	return slices.Compact(world)
 }
 
 // resolvePackages resolves pkgs, with all their dependencies, against
@@ -353,6 +392,62 @@ func (m *Alpine) withPkgs(
 	}
 
 	return ctr, nil
+}
+
+// apkInstall installs the packages with apk into a scratch root and returns
+// the database apk wrote for them, which records each package with its files
+// and scripts. Like unpackPkgs, it runs no install scripts and checks no
+// package signatures, and it runs nothing from the packages, so it works for
+// any architecture.
+func (m *Alpine) apkInstall(repoPkgs []*goapk.RepositoryPackage) *dagger.Directory {
+	// apk 2.14 from Alpine 3.22, for every target: apk 3 writes a
+	// scripts.tar.gz, which apk 2 doesn't read.
+	helper := core.NewContainer().From("alpine:3.22")
+	for i, pkg := range repoPkgs {
+		mntPath := fmt.Sprintf("/mnt/%06d-%s", i, pkg.Filename())
+		helper = helper.WithMountedFile(mntPath, core.HTTP(pkg.URL()))
+	}
+
+	script := []string{"set -eu", "mkdir /scratch"}
+	if m.Distro == DistroWolfi {
+		// wolfi-baselayout links /lib to usr/lib, so apk has to find that
+		// link rather than make a real /lib.
+		script = append(script, "mkdir -p /scratch/usr/lib", "ln -s usr/lib /scratch/lib")
+	}
+	script = append(script,
+		`apk --root /scratch --arch "$1" --initdb --no-scripts --no-network --allow-untrusted add /mnt/*.apk`,
+		"cp -a /scratch/lib/apk/db/. /db/",
+		// Only the database is kept.
+		"rm -rf /scratch",
+	)
+
+	return helper.
+		WithMountedDirectory("/db", core.NewDirectory()).
+		WithExec([]string{"sh", "-c", strings.Join(script, "\n"), "sh", m.Arch}).
+		Directory("/db")
+}
+
+// withApk adds to ctr what apk needs to work: its database and configuration.
+func (m *Alpine) withApk(ctr *dagger.Container, res *resolution) *dagger.Container {
+	// On Wolfi /lib is a link, which a real /lib directory would replace.
+	lib := "/lib"
+	if m.Distro == DistroWolfi {
+		lib = "/usr/lib"
+	}
+
+	dir := core.NewDirectory().
+		WithDirectory(lib+"/apk/db", m.apkInstall(res.pkgs)).
+		WithDirectory(lib+"/apk/exec", core.NewDirectory()).
+		WithDirectory("/var/cache/apk", core.NewDirectory()).
+		WithNewFile("/etc/apk/arch", m.Arch+"\n").
+		WithNewFile("/etc/apk/repositories", strings.Join(res.repos, "\n")+"\n").
+		WithNewFile("/etc/apk/world", strings.Join(m.world(), "\n")+"\n")
+	// In a fixed order, so the same keys give the same cached directory.
+	for _, name := range slices.Sorted(maps.Keys(res.keys)) {
+		dir = dir.WithNewFile("/etc/apk/keys/"+name, string(res.keys[name]))
+	}
+
+	return ctr.WithDirectory("/", dir)
 }
 
 func fetchKeys(branch goapk.ReleaseBranch, arch string, extraKeyURLs []string) (map[string][]byte, error) {

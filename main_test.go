@@ -111,3 +111,31 @@ func TestDirectoryLeavesOutTheBasePackages(t *testing.T) {
 		t.Errorf("Container resolved %v, want busybox among them", got)
 	}
 }
+
+func TestEnableApkAddsApkToolsOnWolfi(t *testing.T) {
+	t.Parallel()
+
+	m := &Alpine{Distro: DistroWolfi, Packages: []string{"git"}}
+	if got, want := m.request(true), []string{"busybox", "git"}; !slices.Equal(got, want) {
+		t.Errorf("without apk, Container requests %v, want %v", got, want)
+	}
+
+	m.EnableApk = true
+	if got, want := m.request(true), []string{"busybox", "apk-tools", "git"}; !slices.Equal(got, want) {
+		t.Errorf("with apk, Container requests %v, want %v", got, want)
+	}
+	if got, want := m.request(false), []string{"git"}; !slices.Equal(got, want) {
+		t.Errorf("with apk, Directory requests %v, want %v", got, want)
+	}
+}
+
+func TestWorldListsEachRequestOnce(t *testing.T) {
+	t.Parallel()
+
+	// The caller repeats a base package and one of their own, and pins one.
+	m := &Alpine{Distro: DistroWolfi, EnableApk: true, Packages: []string{"git", "busybox", "git", "busybox=1.37.0-r0"}}
+	want := []string{"apk-tools", "busybox", "busybox=1.37.0-r0", "git"}
+	if got := m.world(); !slices.Equal(got, want) {
+		t.Errorf("world is %v, want %v", got, want)
+	}
+}
