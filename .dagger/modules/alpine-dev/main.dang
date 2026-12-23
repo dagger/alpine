@@ -1,0 +1,43 @@
+"""
+Development checks for the alpine module.
+"""
+type AlpineDev {
+  """
+  With enableApk, apk adds and removes packages in an Alpine container.
+  """
+  alpineApkCheck: Void @check {
+    alpine(branch: "3.25", packages: ["curl"], enableApk: true)
+      .container
+      .withExec(["sh", "-ec", addAndRemove])
+      .sync
+    null
+  }
+
+  """
+  With enableApk, apk adds and removes packages in a Wolfi container, and /lib
+  stays the link to usr/lib.
+  """
+  wolfiApkCheck: Void @check {
+    alpine(distro: AlpineDistro.WOLFI, packages: ["curl"], enableApk: true)
+      .container
+      .withExec(["sh", "-ec", addAndRemove])
+      .withExec(["sh", "-ec", "test \"$(readlink /lib)\" = usr/lib"])
+      .sync
+    null
+  }
+
+  """
+  A shell script that adds a package and removes a preinstalled one, curl,
+  then has apk compare the files it knows about with the ones on disk.
+  """
+  let addAndRemove: String! = """
+  test -x /usr/bin/curl
+  apk update
+  apk add jq
+  jq -n true
+  apk del curl
+  test ! -e /usr/bin/curl
+  changed=$(apk audit --system)
+  test -z "$changed" || { echo "$changed"; exit 1; }
+  """
+}

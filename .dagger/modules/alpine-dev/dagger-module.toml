@@ -1,0 +1,9 @@
+name = "alpine-dev"
+engineVersion = "v1.0.0-beta.18"
+
+[runtime]
+  source = "dang"
+
+[[dependencies]]
+  name = "alpine"
+  source = "../../.."
