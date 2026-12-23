@@ -50,6 +50,7 @@ func (r Alpine) MarshalJSON() ([]byte, error) {
 		Packages          []string
 		ExtraRepositories []string
 		ExtraKeyURLs      []string
+		EnableApk         bool
 		GoArch            string
 	}
 	concrete.Distro = r.Distro
@@ -58,6 +59,7 @@ func (r Alpine) MarshalJSON() ([]byte, error) {
 	concrete.Packages = r.Packages
 	concrete.ExtraRepositories = r.ExtraRepositories
 	concrete.ExtraKeyURLs = r.ExtraKeyURLs
+	concrete.EnableApk = r.EnableApk
 	concrete.GoArch = r.GoArch
 	return json.Marshal(&concrete)
 }
@@ -70,6 +72,7 @@ func (r *Alpine) UnmarshalJSON(bs []byte) error {
 		Packages          []string
 		ExtraRepositories []string
 		ExtraKeyURLs      []string
+		EnableApk         bool
 		GoArch            string
 	}
 	err := json.Unmarshal(bs, &concrete)
@@ -82,6 +85,7 @@ func (r *Alpine) UnmarshalJSON(bs []byte) error {
 	r.Packages = concrete.Packages
 	r.ExtraRepositories = concrete.ExtraRepositories
 	r.ExtraKeyURLs = concrete.ExtraKeyURLs
+	r.EnableApk = concrete.EnableApk
 	r.GoArch = concrete.GoArch
 	return nil
 }
@@ -217,7 +221,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg distro", err))
 				}
 			}
-			return New(arch, branch, packages, extraRepositories, extraKeyUrls, distro)
+			var enableApk bool
+			if inputArgs["enableApk"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["enableApk"]), &enableApk)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg enableApk", err))
+				}
+			}
+			return New(arch, branch, packages, extraRepositories, extraKeyUrls, distro, enableApk)
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}
